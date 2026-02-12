@@ -65,6 +65,10 @@ typedef struct {
     void* destroy_arg;
     spi_bus_attr_t bus_attr;
     spi_dma_ctx_t *dma_ctx;
+#if SOC_GDMA_SUPPORTED
+    bool dma_init_with_dma;         ///< Bus was originally initialized with DMA
+    int dma_max_transfer_sz;        ///< Original max_transfer_sz from init (for re-acquire)
+#endif
 } spicommon_bus_context_t;
 
 static spicommon_bus_context_t s_mainbus = SPI_MAIN_BUS_DEFAULT();
@@ -853,6 +857,10 @@ esp_err_t spi_bus_initialize(spi_host_device_t host_id, const spi_bus_config_t *
 #else
         bus_attr->internal_mem_align_size = 4;
 #endif
+#if SOC_GDMA_SUPPORTED
+        ctx->dma_init_with_dma = true;
+        ctx->dma_max_transfer_sz = bus_attr->max_transfer_sz;
+#endif
     } else {
         bus_attr->dma_enabled = 0;
         bus_attr->max_transfer_sz = SOC_SPI_MAXIMUM_BUFFER_SIZE;
@@ -963,6 +971,115 @@ const spi_dma_ctx_t* spi_bus_get_dma_ctx(spi_host_device_t host_id)
 
     return bus_ctx[host_id]->dma_ctx;
 }
+
+#if SOC_GDMA_SUPPORTED
+esp_err_t spi_bus_release_dma(spi_host_device_t host_id)
+{
+    SPI_CHECK(is_valid_host(host_id), "invalid host_id", ESP_ERR_INVALID_ARG);
+    SPI_CHECK(bus_ctx[host_id] != NULL, "bus not initialized", ESP_ERR_INVALID_STATE);
+
+    spicommon_bus_context_t *ctx = bus_ctx[host_id];
+    spi_bus_attr_t *bus_attr = &ctx->bus_attr;
+    spi_dma_ctx_t *dma_ctx = ctx->dma_ctx;
+
+    SPI_CHECK(bus_attr->dma_enabled, "DMA not enabled on this bus", ESP_ERR_INVALID_STATE);
+    SPI_CHECK(dma_ctx != NULL, "DMA context is NULL", ESP_ERR_INVALID_STATE);
+
+    // Free DMA descriptors but keep the dma_ctx struct alive.
+    // spi_master.c caches the dma_ctx pointer at spi_bus_add_device() time;
+    // freeing the struct would leave a dangling pointer in the device handle.
+    free(dma_ctx->dmadesc_tx);
+    dma_ctx->dmadesc_tx = NULL;
+    free(dma_ctx->dmadesc_rx);
+    dma_ctx->dmadesc_rx = NULL;
+    dma_ctx->dma_desc_num = 0;
+
+    // Release GDMA channels (disconnect + delete) but keep dma_ctx struct
+    if (dma_ctx->rx_dma_chan) {
+        gdma_disconnect(dma_ctx->rx_dma_chan);
+        gdma_del_channel(dma_ctx->rx_dma_chan);
+        dma_ctx->rx_dma_chan = NULL;
+    }
+    if (dma_ctx->tx_dma_chan) {
+        gdma_disconnect(dma_ctx->tx_dma_chan);
+        gdma_del_channel(dma_ctx->tx_dma_chan);
+        dma_ctx->tx_dma_chan = NULL;
+    }
+
+    // Switch bus to non-DMA mode
+    bus_attr->dma_enabled = false;
+    bus_attr->max_transfer_sz = SOC_SPI_MAXIMUM_BUFFER_SIZE;
+
+    ESP_LOGI(SPI_TAG, "SPI%d DMA released, bus in non-DMA mode (max %d bytes)",
+             host_id + 1, bus_attr->max_transfer_sz);
+    return ESP_OK;
+}
+
+esp_err_t spi_bus_acquire_dma(spi_host_device_t host_id)
+{
+    SPI_CHECK(is_valid_host(host_id), "invalid host_id", ESP_ERR_INVALID_ARG);
+    SPI_CHECK(bus_ctx[host_id] != NULL, "bus not initialized", ESP_ERR_INVALID_STATE);
+
+    spicommon_bus_context_t *ctx = bus_ctx[host_id];
+    spi_bus_attr_t *bus_attr = &ctx->bus_attr;
+
+    SPI_CHECK(!bus_attr->dma_enabled, "DMA already enabled on this bus", ESP_ERR_INVALID_STATE);
+    SPI_CHECK(ctx->dma_init_with_dma, "bus was not initialized with DMA", ESP_ERR_INVALID_STATE);
+    SPI_CHECK(ctx->dma_ctx != NULL, "DMA context struct is missing", ESP_ERR_INVALID_STATE);
+
+    // Retry GDMA channel allocation with timeout, matching the pattern used by
+    // crypto_shared_gdma_new_channel() in esp_crypto_shared_gdma.c. GDMA channels
+    // may be temporarily held by crypto (AES/SHA) or other peripherals.
+    #define SPI_DMA_ACQUIRE_TIMEOUT_MS  1000
+    #define SPI_DMA_ACQUIRE_DELAY_MS    100
+
+    esp_err_t ret = ESP_FAIL;
+    int waited_ms = 0;
+
+    // Reuse the existing dma_ctx struct (don't allocate a new one).
+    // alloc_dma_chan fills in tx_dma_chan and rx_dma_chan on the existing struct.
+    while (1) {
+        ret = alloc_dma_chan(host_id, SPI_DMA_CH_AUTO, ctx->dma_ctx);
+        if (ret == ESP_OK) {
+            break;
+        } else if (waited_ms >= SPI_DMA_ACQUIRE_TIMEOUT_MS) {
+            ESP_LOGW(SPI_TAG, "SPI%d DMA acquire timed out after %dms", host_id + 1, waited_ms);
+            return ret;
+        }
+        waited_ms += SPI_DMA_ACQUIRE_DELAY_MS;
+        vTaskDelay(pdMS_TO_TICKS(SPI_DMA_ACQUIRE_DELAY_MS));
+    }
+
+    // Allocate DMA descriptors with original max_transfer_sz
+    ret = spicommon_dma_desc_alloc(ctx->dma_ctx, ctx->dma_max_transfer_sz, &bus_attr->max_transfer_sz);
+    if (ret != ESP_OK) {
+        // Clean up the channels we just allocated (but keep the struct)
+        if (ctx->dma_ctx->rx_dma_chan) {
+            gdma_disconnect(ctx->dma_ctx->rx_dma_chan);
+            gdma_del_channel(ctx->dma_ctx->rx_dma_chan);
+            ctx->dma_ctx->rx_dma_chan = NULL;
+        }
+        if (ctx->dma_ctx->tx_dma_chan) {
+            gdma_disconnect(ctx->dma_ctx->tx_dma_chan);
+            gdma_del_channel(ctx->dma_ctx->tx_dma_chan);
+            ctx->dma_ctx->tx_dma_chan = NULL;
+        }
+        return ret;
+    }
+
+    // Re-enable DMA mode
+    bus_attr->dma_enabled = true;
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+    esp_cache_get_alignment(MALLOC_CAP_DMA, (size_t *)&bus_attr->internal_mem_align_size);
+#else
+    bus_attr->internal_mem_align_size = 4;
+#endif
+
+    ESP_LOGI(SPI_TAG, "SPI%d DMA acquired, max transfer %d bytes",
+             host_id + 1, bus_attr->max_transfer_sz);
+    return ESP_OK;
+}
+#endif // SOC_GDMA_SUPPORTED
 
 esp_err_t spi_bus_free(spi_host_device_t host_id)
 {

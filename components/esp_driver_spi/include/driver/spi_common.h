@@ -183,6 +183,53 @@ esp_err_t spi_bus_free(spi_host_device_t host_id);
  */
 void *spi_bus_dma_memory_alloc(spi_host_device_t host_id, size_t size, uint32_t extra_heap_caps);
 
+#if SOC_GDMA_SUPPORTED
+/**
+ * @brief Release the DMA channel from an SPI bus
+ *
+ * Temporarily releases the GDMA channel(s) allocated to this SPI bus, making
+ * them available for other peripherals (e.g., crypto, ADC). After this call,
+ * the bus remains initialized but DMA is disabled. Any SPI transaction that
+ * would require DMA will fail with ESP_ERR_INVALID_STATE until DMA is
+ * re-acquired via spi_bus_acquire_dma().
+ *
+ * The bus must have been initialized with DMA enabled (SPI_DMA_CH_AUTO).
+ * The caller must ensure no SPI transaction is in progress (e.g., by holding
+ * the bus via spi_device_acquire_bus() or ensuring all devices are idle).
+ *
+ * @param host_id SPI peripheral whose DMA channel to release
+ * @return
+ *         - ESP_OK                on success, DMA channel released
+ *         - ESP_ERR_INVALID_ARG   if host_id is invalid
+ *         - ESP_ERR_INVALID_STATE if bus not initialized or DMA not enabled
+ */
+esp_err_t spi_bus_release_dma(spi_host_device_t host_id);
+
+/**
+ * @brief Re-acquire a DMA channel for an SPI bus
+ *
+ * Allocates a new GDMA channel for this SPI bus, restoring DMA capability
+ * after a prior call to spi_bus_release_dma(). On success, DMA-based SPI
+ * transactions are available again.
+ *
+ * If no GDMA channel is immediately available, retries every 100ms for up
+ * to 1 second (matching the crypto GDMA allocation pattern). Returns
+ * ESP_ERR_NOT_FOUND if no channel becomes available within the timeout,
+ * and the bus remains in non-DMA mode.
+ *
+ * The caller must ensure no SPI transaction is in progress.
+ *
+ * @param host_id SPI peripheral to acquire DMA channel for
+ * @return
+ *         - ESP_OK                on success, DMA channel acquired
+ *         - ESP_ERR_INVALID_ARG   if host_id is invalid
+ *         - ESP_ERR_INVALID_STATE if bus not initialized or DMA already enabled
+ *         - ESP_ERR_NOT_FOUND     if no GDMA channel is available
+ *         - ESP_ERR_NO_MEM        if out of memory for DMA descriptors
+ */
+esp_err_t spi_bus_acquire_dma(spi_host_device_t host_id);
+#endif // SOC_GDMA_SUPPORTED
+
 #ifdef __cplusplus
 }
 #endif
